@@ -212,8 +212,8 @@ class SimulatedIMU:
 def record_session_to_csv(
     duration_sec=30,
     sample_hz=50,
-    csv_path="/data/session_S001.csv",
-    session_id="S001",
+    csv_path=None,
+    session_id=None,
     patient_id="P001",
     placement="forearm_right",
     use_simulation=False,
@@ -223,6 +223,10 @@ def record_session_to_csv(
     Read MPU-6050 for 'duration_sec' at 'sample_hz' and write directly to CSV.
     CSV columns: time_ms, ax_raw,ay_raw,az_raw, gx_raw,gy_raw,gz_raw, ax_g,ay_g,az_g, gx_dps,gy_dps,gz_dps, seq
     """
+    # --- Resolve defaults depending on session_id ---
+    if csv_path is None:
+        csv_path = "/data/session_{}.csv".format(session_id or "S001")
+
     # --- I2C + IMU init (or simulated IMU) ---
     if use_simulation:
         imu = SimulatedIMU(accel_range=2, gyro_range=250, cycle_ms=sim_cycle_ms)
@@ -423,7 +427,11 @@ if __name__ == "__main__":
     # Adjust these to your needs:
     DURATION_SEC = 15   # record for 30 seconds
     SAMPLE_HZ    = 50   # 50 samples per second
-    CSV_PATH     = "/data/session_S001.csv"
+
+    # Session ID 
+    SESSION_ID = "S003"
+
+    CSV_PATH     = "/data/session_{}.csv".format(SESSION_ID)
     
     # REST API URL
     API_URL      = "https://apex.oracle.com/pls/apex/a01795338/rehab/samples"
@@ -434,7 +442,7 @@ if __name__ == "__main__":
         duration_sec=DURATION_SEC,
         sample_hz=SAMPLE_HZ,
         csv_path=CSV_PATH,
-        session_id="S002",
+        session_id=SESSION_ID,
         patient_id="P001",
         placement="forearm_right",
         use_simulation=True
@@ -444,7 +452,7 @@ if __name__ == "__main__":
     if API_URL:
         send_csv_to_api(
             csv_path=CSV_PATH,
-            session_id="S002",
+            session_id=SESSION_ID,
             patient_id="P001",
             api_url=API_URL,
             wifi_ssid=WIFI_SSID,
