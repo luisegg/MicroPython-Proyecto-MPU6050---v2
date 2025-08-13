@@ -6,6 +6,7 @@ from machine import Pin, I2C
 import time
 import os
 import math
+import gc
 import ujson as json
 
 # --------- MPU-6050 I2C address and registers ----------
@@ -313,7 +314,10 @@ def _get_dir_from_path(file_path):
 
 
 # --------------- Networking & API helpers ---------------
-def _connect_wifi(ssid, password, timeout_s=20):
+def _ensure_wifi_connected(ssid=None, password=None, timeout_s=90):
+    """Wait until WiFi is connected. If SSID provided, try to connect first.
+    Returns True if connected within timeout, else False.
+    """
     try:
         import network
     except Exception as e:
@@ -322,16 +326,19 @@ def _connect_wifi(ssid, password, timeout_s=20):
     wlan = network.WLAN(network.STA_IF)
     if not wlan.active():
         wlan.active(True)
-    if not wlan.isconnected():
-        print("Connecting WiFi...")
-        wlan.connect(ssid, password)
-        start = time.ticks_ms()
-        while not wlan.isconnected() and time.ticks_diff(time.ticks_ms(), start) < timeout_s * 1000:
-            time.sleep_ms(200)
+    if not wlan.isconnected() and ssid is not None:
+        wlan.connect(ssid, password or "")
+    start = time.ticks_ms()
+    while not wlan.isconnected() and time.ticks_diff(time.ticks_ms(), start) < timeout_s * 1000:
+        time.sleep_ms(250)
     if wlan.isconnected():
-        print("WiFi connected:", wlan.ifconfig())
+        try:
+            print("WiFi connected:", wlan.ifconfig())
+        except Exception:
+            pass
+        time.sleep_ms(300)
         return True
-    print("WiFi connect timeout")
+    print("WiFi not connected after", timeout_s, "s")
     return False
 
 
@@ -361,12 +368,13 @@ def _parse_csv_line_to_record(line):
         return None
 
 
-def _send_csv_to_api(api_url, csv_path, session_id, patient_id, wifi_ssid=None, wifi_password=None, batch_size=150, http_headers=None):
-    # Optionally connect WiFi
-    if wifi_ssid and wifi_password:
-        ok = _connect_wifi(wifi_ssid, wifi_password)
-        if not ok:
-            raise Exception("WiFi not connected")
+def send_csv_to_api(csv_path, session_id, patient_id, api_url, wifi_ssid=None, wifi_password=None, batch_size=150, headers=None):
+    """Send a CSV file to the REST API in batches (single public API).
+    Ensures WiFi, streams CSV lines, batches, and POSTs JSON.
+    """
+    # Ensure WiFi is connected (retry patiently for simulator)
+    if not _ensure_wifi_connected(wifi_ssid, wifi_password, timeout_s=90):
+        raise Exception("WiFi not connected")
 
     try:
         import urequests as requests
@@ -374,7 +382,7 @@ def _send_csv_to_api(api_url, csv_path, session_id, patient_id, wifi_ssid=None, 
         # Fallback name if available as requests.py
         import requests  # type: ignore
 
-    headers = http_headers or {"Content-Type": "application/json"}
+    effective_headers = headers or {"Content-Type": "application/json", "Connection": "close"}
     batch = []
     sent = 0
 
@@ -388,63 +396,45 @@ def _send_csv_to_api(api_url, csv_path, session_id, patient_id, wifi_ssid=None, 
             batch.append(rec)
             if len(batch) >= batch_size:
                 payload = {"session_id": session_id, "patient_id": patient_id, "records": batch}
-                resp = requests.post(api_url, data=json.dumps(payload), headers=headers)
-                try:
-                    _ = resp.text  # force read to free socket
-                except Exception:
-                    pass
+                resp = requests.post(api_url, data=json.dumps(payload), headers=effective_headers)
                 resp.close()
                 sent += len(batch)
                 batch = []
+                gc.collect()
 
     # Send remaining
     if batch:
         payload = {"session_id": session_id, "patient_id": patient_id, "records": batch}
-        resp = requests.post(api_url, data=json.dumps(payload), headers=headers)
-        try:
-            _ = resp.text
-        except Exception:
-            pass
+        resp = requests.post(api_url, data=json.dumps(payload), headers=effective_headers)
         resp.close()
         sent += len(batch)
+        gc.collect()
 
     print("API sent records:", sent)
 
 
-def send_csv_to_api(csv_path, session_id, patient_id, api_url, wifi_ssid=None, wifi_password=None, batch_size=150, headers=None):
-    """Public wrapper to send a CSV file to the REST API in batches.
-    Keeps capture and transport responsibilities separated.
-    """
-    return _send_csv_to_api(
-        api_url=api_url,
-        csv_path=csv_path,
-        session_id=session_id,
-        patient_id=patient_id,
-        wifi_ssid=wifi_ssid,
-        wifi_password=wifi_password,
-        batch_size=batch_size,
-        http_headers=headers or {"Content-Type": "application/json"}
-    )
-
-
 # --------------- Entry point ---------------
 if __name__ == "__main__":
+
+    # Data to connect to wifi
+    WIFI_SSID    = "Wokwi-GUEST"
+    WIFI_PASSWORD= ""
+
     # Adjust these to your needs:
     DURATION_SEC = 15   # record for 30 seconds
     SAMPLE_HZ    = 50   # 50 samples per second
     CSV_PATH     = "/data/session_S001.csv"
     
-    # REST API configuration
-    API_URL      = None  # e.g. "http://192.168.1.50:8080/api/sessions"
-    WIFI_SSID    = None  # e.g. "MyWiFi"
-    WIFI_PASSWORD= None  # e.g. "password123"
+    # REST API URL
+    API_URL      = "https://apex.oracle.com/pls/apex/a01795338/rehab/samples"
+
 
     # 1) Captura y guarda CSV
     record_session_to_csv(
         duration_sec=DURATION_SEC,
         sample_hz=SAMPLE_HZ,
         csv_path=CSV_PATH,
-        session_id="S001",
+        session_id="S002",
         patient_id="P001",
         placement="forearm_right",
         use_simulation=True
@@ -454,12 +444,12 @@ if __name__ == "__main__":
     if API_URL:
         send_csv_to_api(
             csv_path=CSV_PATH,
-            session_id="S001",
+            session_id="S002",
             patient_id="P001",
             api_url=API_URL,
             wifi_ssid=WIFI_SSID,
             wifi_password=WIFI_PASSWORD,
-            batch_size=150,
+            batch_size=50,
             headers={"Content-Type": "application/json"}
         )
     
