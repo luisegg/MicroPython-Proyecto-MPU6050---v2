@@ -428,8 +428,9 @@ if __name__ == "__main__":
     DURATION_SEC = 15   # record for 30 seconds
     SAMPLE_HZ    = 50   # 50 samples per second
 
-    # Session ID 
-    SESSION_ID = "S003"
+	# Session and Patient IDs (configure here)
+    SESSION_ID = "S006"
+    PATIENT_ID = "P001"
 
     CSV_PATH     = "/data/session_{}.csv".format(SESSION_ID)
     
@@ -443,7 +444,7 @@ if __name__ == "__main__":
         sample_hz=SAMPLE_HZ,
         csv_path=CSV_PATH,
         session_id=SESSION_ID,
-        patient_id="P001",
+			patient_id=PATIENT_ID,
         placement="forearm_right",
         use_simulation=True
     )
@@ -453,7 +454,7 @@ if __name__ == "__main__":
         send_csv_to_api(
             csv_path=CSV_PATH,
             session_id=SESSION_ID,
-            patient_id="P001",
+				patient_id=PATIENT_ID,
             api_url=API_URL,
             wifi_ssid=WIFI_SSID,
             wifi_password=WIFI_PASSWORD,
