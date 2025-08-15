@@ -12,7 +12,7 @@ import ujson as json
 # --------- MPU-6050 I2C address and registers ----------
 MPU6050_ADDR   = 0x68
 REG_SMPLRT_DIV = 0x19
-REG_CONFIG     = 0x1A
+REG_DLPF_CONF  = 0x1A
 REG_GYRO_CONF  = 0x1B
 REG_ACCEL_CONF = 0x1C
 REG_INT_ENABLE = 0x38
@@ -27,39 +27,57 @@ GYRO_SENS  = {250: 131.0, 500: 65.5, 1000: 32.8, 2000: 16.4}
 
 class MPU6050:
     """Minimal MPU-6050 driver: config, calibration, raw reads."""
-    def __init__(self, i2c, addr=MPU6050_ADDR, accel_range=2, gyro_range=250):
+    def __init__(self, i2c, addr=MPU6050_ADDR,
+                 accel_range_g=2, gyro_range_dps=250,
+                 dlpf_hz=44, odr_hz=125):
         self.i2c  = i2c
         self.addr = addr
 
-        # Wake up the device
+        # Wake up device
         self._write(REG_PWR_MGMT_1, bytes([0x00]))
         time.sleep_ms(50)
 
-        # Set sample rate and DLPF (Digital Low-Pass Filter)
-        # With DLPF=3, gyro output rate = 1 kHz (then divided by SMPLRT_DIV)
-        self._write(REG_SMPLRT_DIV, bytes([0x07]))  # 1kHz/(1+7)=125 Hz
-        self._write(REG_CONFIG,     bytes([0x03]))  # ~44 Hz bandwidth
+        # Map DLPF (Digital Low-Pass Filter) frequency to register value
+        dlpf_cfg_map = {
+            5: 0x06, 10: 0x05, 20: 0x04,
+            42: 0x03, 44: 0x03, 94: 0x02,
+            184: 0x01, 260: 0x00
+        }
+        reg_val = dlpf_cfg_map.get(dlpf_hz, 0x03)
+        self._write(REG_DLPF_CONF, bytes([reg_val]))
+
+        # Determine base frequency from DLPF setting
+        if reg_val in (0x00, 0x07):
+            base_rate = 8000  # Hz, DLPF off
+        else:
+            base_rate = 1000  # Hz, DLPF on
+
+        # Calculate SMPLRT_DIV from desired ODR
+        smplrt_div = int(base_rate / odr_hz) - 1
+        if smplrt_div < 0:
+            smplrt_div = 0
+        self._write(REG_SMPLRT_DIV, bytes([smplrt_div & 0xFF]))
 
         # Configure full-scale ranges
-        self._set_accel_range(accel_range)
-        self._set_gyro_range(gyro_range)
+        self._set_accel_range(accel_range_g)
+        self._set_gyro_range(gyro_range_dps)
 
-        # Optional: enable "data ready" interrupt (not used here)
-        self._write(REG_INT_ENABLE, bytes([0x01]))
+        # Enable "data ready" interrupt (optional)
+        #self._write(REG_INT_ENABLE, bytes([0x01]))
 
         # Store scales for conversion
-        self.accel_scale = ACCEL_SENS.get(accel_range, 16384.0)
-        self.gyro_scale  = GYRO_SENS.get(gyro_range, 131.0)
+        self.accel_scale = ACCEL_SENS.get(accel_range_g, 16384.0)
+        self.gyro_scale  = GYRO_SENS.get(gyro_range_dps, 131.0)
 
         # Bias (set by calibrate())
         self.ax_bias = self.ay_bias = self.az_bias = 0.0
         self.gx_bias = self.gy_bias = self.gz_bias = 0.0
 
-        # Keep chosen ranges for metadata
-        self.accel_range = accel_range
-        self.gyro_range  = gyro_range
-        self.dlpf_hz     = 44
-        self.odr_hz      = 125
+        # Store chosen ranges and rates for metadata
+        self.accel_range = accel_range_g
+        self.gyro_range  = gyro_range_dps
+        self.dlpf_hz     = dlpf_hz
+        self.odr_hz      = base_rate / (1 + smplrt_div)
 
     def calibrate(self, samples=600, delay_ms=2):
         """Collect averages at rest to compute biases (offsets)."""
@@ -120,15 +138,15 @@ class SimulatedIMU:
     """Generate synthetic readings simulating a feeding gesture cycle.
     Phases (cycle ~4s): rest → lift (pitch ↑) → supinate (roll ↑) → pause → lower → unsupinate.
     """
-    def __init__(self, accel_range=2, gyro_range=250, cycle_ms=4000):
-        self.accel_scale = ACCEL_SENS.get(accel_range, 16384.0)
-        self.gyro_scale  = GYRO_SENS.get(gyro_range, 131.0)
+    def __init__(self, accel_range_g=2, gyro_range_dps=250, dlpf_hz=44, odr_hz=125, cycle_ms=4000):
+        self.accel_scale = ACCEL_SENS.get(accel_range_g, 16384.0)
+        self.gyro_scale  = GYRO_SENS.get(gyro_range_dps, 131.0)
         self.ax_bias = self.ay_bias = self.az_bias = 0.0
         self.gx_bias = self.gy_bias = self.gz_bias = 0.0
-        self.accel_range = accel_range
-        self.gyro_range  = gyro_range
-        self.dlpf_hz     = 44
-        self.odr_hz      = 125
+        self.accel_range = accel_range_g
+        self.gyro_range  = gyro_range_dps
+        self.dlpf_hz     = dlpf_hz
+        self.odr_hz      = odr_hz
         self.start_ms    = time.ticks_ms()
         self.cycle_ms    = cycle_ms
 
@@ -217,7 +235,11 @@ def record_session_to_csv(
     patient_id="P001",
     placement="forearm_right",
     use_simulation=False,
-    sim_cycle_ms=4000
+    sim_cycle_ms=4000,
+    accel_range_g=2,
+    gyro_range_dps=250,
+    dlpf_hz=44,
+    odr_hz=125
 ):
     """
     Read MPU-6050 for 'duration_sec' at 'sample_hz' and write directly to CSV.
@@ -229,10 +251,18 @@ def record_session_to_csv(
 
     # --- I2C + IMU init (or simulated IMU) ---
     if use_simulation:
-        imu = SimulatedIMU(accel_range=2, gyro_range=250, cycle_ms=sim_cycle_ms)
+        imu = SimulatedIMU(accel_range_g=accel_range_g, 
+                           gyro_range_dps=gyro_range_dps, 
+                           dlpf_hz=dlpf_hz, 
+                           odr_hz=odr_hz, 
+                           cycle_ms=sim_cycle_ms)
     else:
         i2c = I2C(0, sda=Pin(21), scl=Pin(22), freq=400_000)
-        imu = MPU6050(i2c, accel_range=2, gyro_range=250)
+        imu = MPU6050(i2c, 
+                      accel_range_g=accel_range_g, 
+                      gyro_range_dps=gyro_range_dps, 
+                      dlpf_hz=dlpf_hz, 
+                      odr_hz=odr_hz)
 
     # --- Calibration ---
     print("Calibrating... keep still.")
@@ -372,7 +402,8 @@ def _parse_csv_line_to_record(line):
         return None
 
 
-def send_csv_to_api(csv_path, session_id, patient_id, api_url, wifi_ssid=None, wifi_password=None, batch_size=150, headers=None):
+def send_csv_to_api(csv_path, session_id, patient_id, api_url, wifi_ssid=None, wifi_password=None, batch_size=150, headers=None,
+                   therapist_id="T001", device="ESP32", imu="MPU6050", accel_range_g=2, gyro_range_dps=250, dlpf_hz=44, odr_hz=125, sampling_hz=50, placement="forearm_right"):
     """Send a CSV file to the REST API in batches (single public API).
     Ensures WiFi, streams CSV lines, batches, and POSTs JSON.
     """
@@ -399,7 +430,20 @@ def send_csv_to_api(csv_path, session_id, patient_id, api_url, wifi_ssid=None, w
                 continue
             batch.append(rec)
             if len(batch) >= batch_size:
-                payload = {"session_id": session_id, "patient_id": patient_id, "records": batch}
+                payload = {
+                    "session_id": session_id,
+                    "patient_id": patient_id,
+                    "therapist_id": therapist_id,
+                    "device": device,
+                    "imu": imu,
+                    "accel_range_g": accel_range_g,
+                    "gyro_range_dps": gyro_range_dps,
+                    "dlpf_hz": dlpf_hz,
+                    "odr_hz": odr_hz,
+                    "sampling_hz": sampling_hz,
+                    "placement": placement,
+                    "records": batch
+                }
                 resp = requests.post(api_url, data=json.dumps(payload), headers=effective_headers)
                 resp.close()
                 sent += len(batch)
@@ -408,7 +452,20 @@ def send_csv_to_api(csv_path, session_id, patient_id, api_url, wifi_ssid=None, w
 
     # Send remaining
     if batch:
-        payload = {"session_id": session_id, "patient_id": patient_id, "records": batch}
+        payload = {
+            "session_id": session_id,
+            "patient_id": patient_id,
+            "therapist_id": therapist_id,
+            "device": device,
+            "imu": imu,
+            "accel_range_g": accel_range_g,
+            "gyro_range_dps": gyro_range_dps,
+            "dlpf_hz": dlpf_hz,
+            "odr_hz": odr_hz,
+            "sampling_hz": sampling_hz,
+            "placement": placement,
+            "records": batch
+        }
         resp = requests.post(api_url, data=json.dumps(payload), headers=effective_headers)
         resp.close()
         sent += len(batch)
@@ -425,12 +482,24 @@ if __name__ == "__main__":
     WIFI_PASSWORD= ""
 
     # Adjust these to your needs:
-    DURATION_SEC = 15   # record for 30 seconds
-    SAMPLE_HZ    = 50   # 50 samples per second
+    DURATION_SEC = 5   # record for X seconds
+    SAMPLE_HZ    = 50   # X samples per second
 
-	# Session and Patient IDs (configure here)
-    SESSION_ID = "S006"
+    # Session and Patient IDs (configure here)
+    SESSION_ID = "S016"
     PATIENT_ID = "P001"
+
+    # Sensor configuration
+    ACCEL_RANGE_G = 2
+    GYRO_RANGE_DPS = 250
+    DLPF_HZ = 44
+    ODR_HZ = 125
+
+    # Metadata for payload
+    THERAPIST_ID = "T002"
+    DEVICE = "ESP32"
+    IMU = "MPU6050"
+    PLACEMENT = "forearm_right"
 
     CSV_PATH     = "/data/session_{}.csv".format(SESSION_ID)
     
@@ -444,9 +513,14 @@ if __name__ == "__main__":
         sample_hz=SAMPLE_HZ,
         csv_path=CSV_PATH,
         session_id=SESSION_ID,
-			patient_id=PATIENT_ID,
-        placement="forearm_right",
-        use_simulation=True
+        patient_id=PATIENT_ID,
+        placement=PLACEMENT,
+        use_simulation=True,
+        sim_cycle_ms=4000,
+        accel_range_g=ACCEL_RANGE_G,
+        gyro_range_dps=GYRO_RANGE_DPS,
+        dlpf_hz=DLPF_HZ,
+        odr_hz=ODR_HZ
     )
 
     # 2) Envío a API (opcional)
@@ -454,11 +528,20 @@ if __name__ == "__main__":
         send_csv_to_api(
             csv_path=CSV_PATH,
             session_id=SESSION_ID,
-				patient_id=PATIENT_ID,
+			patient_id=PATIENT_ID,
             api_url=API_URL,
             wifi_ssid=WIFI_SSID,
             wifi_password=WIFI_PASSWORD,
             batch_size=50,
-            headers={"Content-Type": "application/json"}
+            headers={"Content-Type": "application/json"},
+            therapist_id=THERAPIST_ID,
+            device=DEVICE,
+            imu=IMU,
+            accel_range_g=ACCEL_RANGE_G,
+            gyro_range_dps=GYRO_RANGE_DPS,
+            dlpf_hz=DLPF_HZ,
+            odr_hz=ODR_HZ,
+            sampling_hz=SAMPLE_HZ,
+            placement=PLACEMENT
         )
     
